@@ -1,0 +1,347 @@
+heat_template_version: 2021-04-16
+
+description: >
+  3-tier architecture deployment with nginx load balancer, Python FastAPI backend,
+  and PostgreSQL database
+
+parameters:
+  key_name:
+    type: string
+    description: Name of keypair to assign to servers
+    default: my-key
+
+  image:
+    type: string
+    description: Name of image to use for servers
+    default: ubuntu-22.04
+
+  flavor:
+    type: string
+    description: Flavor to use for servers
+    default: m1.small
+
+  public_net:
+    type: string
+    description: Public network for floating IP
+    default: public
+
+  db_password:
+    type: string
+    description: Database password
+    hidden: true
+    default: secure_password_123
+
+resources:
+  # Network resources
+  private_net:
+    type: OS::Neutron::Net
+    properties:
+      name: todo-private-net
+
+  private_subnet:
+    type: OS::Neutron::Subnet
+    properties:
+      network_id: { get_resource: private_net }
+      cidr: 10.0.0.0/24
+      gateway_ip: 10.0.0.1
+      dns_nameservers:
+        - 8.8.8.8
+        - 8.8.4.4
+
+  router:
+    type: OS::Neutron::Router
+    properties:
+      external_gateway_info:
+        network: { get_param: public_net }
+
+  router_interface:
+    type: OS::Neutron::RouterInterface
+    properties:
+      router_id: { get_resource: router }
+      subnet_id: { get_resource: private_subnet }
+
+  # Security Groups
+  database_secgroup:
+    type: OS::Neutron::SecurityGroup
+    properties:
+      description: Security group for PostgreSQL database
+      name: database-secgroup
+      rules:
+        - remote_ip_prefix: 10.0.0.0/24
+          protocol: tcp
+          port_range_min: 5432
+          port_range_max: 5432
+        - remote_ip_prefix: 0.0.0.0/0
+          protocol: tcp
+          port_range_min: 22
+          port_range_max: 22
+
+  backend_secgroup:
+    type: OS::Neutron::SecurityGroup
+    properties:
+      description: Security group for backend web server
+      name: backend-secgroup
+      rules:
+        - remote_ip_prefix: 10.0.0.0/24
+          protocol: tcp
+          port_range_min: 8000
+          port_range_max: 8000
+        - remote_ip_prefix: 0.0.0.0/0
+          protocol: tcp
+          port_range_min: 22
+          port_range_max: 22
+
+  loadbalancer_secgroup:
+    type: OS::Neutron::SecurityGroup
+    properties:
+      description: Security group for nginx load balancer
+      name: loadbalancer-secgroup
+      rules:
+        - remote_ip_prefix: 0.0.0.0/0
+          protocol: tcp
+          port_range_min: 80
+          port_range_max: 80
+        - remote_ip_prefix: 0.0.0.0/0
+          protocol: tcp
+          port_range_min: 443
+          port_range_max: 443
+        - remote_ip_prefix: 0.0.0.0/0
+          protocol: tcp
+          port_range_min: 22
+          port_range_max: 22
+
+  # Database Instance
+  database_port:
+    type: OS::Neutron::Port
+    properties:
+      network_id: { get_resource: private_net }
+      fixed_ips:
+        - subnet_id: { get_resource: private_subnet }
+          ip_address: 10.0.0.10
+      security_groups:
+        - { get_resource: database_secgroup }
+
+  database_instance:
+    type: OS::Nova::Server
+    properties:
+      name: todo-database
+      image: { get_param: image }
+      flavor: { get_param: flavor }
+      key_name: { get_param: key_name }
+      networks:
+        - port: { get_resource: database_port }
+      user_data_format: RAW
+      user_data:
+        str_replace:
+          template: |
+            #!/bin/bash
+            set -e
+
+            # Update system
+            apt-get update
+            apt-get install -y postgresql postgresql-contrib
+
+            # Configure PostgreSQL
+            sudo -u postgres psql -c "CREATE USER todouser WITH PASSWORD '$db_password';"
+            sudo -u postgres psql -c "CREATE DATABASE todo_db OWNER todouser;"
+
+            # Allow remote connections
+            echo "host all all 10.0.0.0/24 md5" >> /etc/postgresql/*/main/pg_hba.conf
+            sed -i "s/#listen_addresses = 'localhost'/listen_addresses = '*'/g" /etc/postgresql/*/main/postgresql.conf
+
+            # Restart PostgreSQL
+            systemctl restart postgresql
+            systemctl enable postgresql
+          params:
+            $db_password: { get_param: db_password }
+
+  # Backend Instance
+  backend_port:
+    type: OS::Neutron::Port
+    properties:
+      network_id: { get_resource: private_net }
+      fixed_ips:
+        - subnet_id: { get_resource: private_subnet }
+          ip_address: 10.0.0.20
+      security_groups:
+        - { get_resource: backend_secgroup }
+
+  backend_instance:
+    type: OS::Nova::Server
+    depends_on: database_instance
+    properties:
+      name: todo-backend
+      image: { get_param: image }
+      flavor: { get_param: flavor }
+      key_name: { get_param: key_name }
+      networks:
+        - port: { get_resource: backend_port }
+      user_data_format: RAW
+      user_data:
+        str_replace:
+          template: |
+            #!/bin/bash
+            set -e
+
+            # Update system
+            apt-get update
+            apt-get install -y python3 python3-pip python3-venv git postgresql-client
+
+            # Clone or setup application
+            mkdir -p /opt/todo-app
+            cd /opt/todo-app
+
+            # Create virtual environment
+            python3 -m venv venv
+            source venv/bin/activate
+
+            # Install dependencies
+            pip install fastapi uvicorn sqlalchemy psycopg2-binary pydantic pydantic-settings alembic
+
+            # Create application files
+            cat > /opt/todo-app/.env << 'ENVEOF'
+            DATABASE_URL=postgresql://todouser:$db_password@10.0.0.10:5432/todo_db
+            ENVEOF
+
+            # Wait for database to be ready
+            sleep 30
+
+            # Create systemd service
+            cat > /etc/systemd/system/todo-backend.service << 'SERVICEEOF'
+            [Unit]
+            Description=Todo Backend API
+            After=network.target
+
+            [Service]
+            Type=simple
+            User=root
+            WorkingDirectory=/opt/todo-app
+            Environment="PATH=/opt/todo-app/venv/bin"
+            ExecStart=/opt/todo-app/venv/bin/uvicorn app.main:app --host 0.0.0.0 --port 8000
+            Restart=always
+
+            [Install]
+            WantedBy=multi-user.target
+            SERVICEEOF
+
+            # Note: Application code should be deployed separately
+            # This service will start once code is deployed
+            systemctl daemon-reload
+          params:
+            $db_password: { get_param: db_password }
+
+  # Load Balancer / Frontend Instance
+  loadbalancer_port:
+    type: OS::Neutron::Port
+    properties:
+      network_id: { get_resource: private_net }
+      fixed_ips:
+        - subnet_id: { get_resource: private_subnet }
+          ip_address: 10.0.0.30
+      security_groups:
+        - { get_resource: loadbalancer_secgroup }
+
+  loadbalancer_floating_ip:
+    type: OS::Neutron::FloatingIP
+    properties:
+      floating_network: { get_param: public_net }
+      port_id: { get_resource: loadbalancer_port }
+
+  loadbalancer_instance:
+    type: OS::Nova::Server
+    depends_on: backend_instance
+    properties:
+      name: todo-loadbalancer
+      image: { get_param: image }
+      flavor: { get_param: flavor }
+      key_name: { get_param: key_name }
+      networks:
+        - port: { get_resource: loadbalancer_port }
+      user_data_format: RAW
+      user_data:
+        str_replace:
+          template: |
+            #!/bin/bash
+            set -e
+
+            # Update system
+            apt-get update
+            apt-get install -y nginx
+
+            # Create nginx configuration
+            cat > /etc/nginx/sites-available/todo-app << 'NGINXEOF'
+            upstream backend {
+                server 10.0.0.20:8000;
+            }
+
+            server {
+                listen 80;
+                server_name _;
+
+                # Frontend static files
+                location / {
+                    root /var/www/todo-app;
+                    index index.html;
+                    try_files $uri $uri/ /index.html;
+                }
+
+                # Backend API
+                location /todos {
+                    proxy_pass http://backend;
+                    proxy_set_header Host $host;
+                    proxy_set_header X-Real-IP $remote_addr;
+                    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+                    proxy_set_header X-Forwarded-Proto $scheme;
+                }
+
+                location /docs {
+                    proxy_pass http://backend;
+                    proxy_set_header Host $host;
+                    proxy_set_header X-Real-IP $remote_addr;
+                }
+
+                location /openapi.json {
+                    proxy_pass http://backend;
+                    proxy_set_header Host $host;
+                    proxy_set_header X-Real-IP $remote_addr;
+                }
+            }
+            NGINXEOF
+
+            # Create web directory
+            mkdir -p /var/www/todo-app
+
+            # Enable site
+            ln -sf /etc/nginx/sites-available/todo-app /etc/nginx/sites-enabled/
+            rm -f /etc/nginx/sites-enabled/default
+
+            # Restart nginx
+            systemctl restart nginx
+            systemctl enable nginx
+          params:
+            $backend_ip: { get_attr: [backend_instance, first_address] }
+
+outputs:
+  loadbalancer_public_ip:
+    description: Public IP address of the load balancer
+    value: { get_attr: [loadbalancer_floating_ip, floating_ip_address] }
+
+  loadbalancer_url:
+    description: URL to access the application
+    value:
+      str_replace:
+        template: http://$ip/
+        params:
+          $ip: { get_attr: [loadbalancer_floating_ip, floating_ip_address] }
+
+  database_ip:
+    description: Private IP of database server
+    value: { get_attr: [database_instance, first_address] }
+
+  backend_ip:
+    description: Private IP of backend server
+    value: { get_attr: [backend_instance, first_address] }
+
+  network_id:
+    description: ID of the private network
+    value: { get_resource: private_net }

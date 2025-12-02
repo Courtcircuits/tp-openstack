@@ -1,0 +1,18 @@
+# Heat Stack Parameters Example
+# Copy this file to parameters.yaml and customize for your environment
+
+parameters:
+  # SSH keypair name (must exist in OpenStack)
+  key_name: my-key
+
+  # OS image name (use: openstack image list)
+  image: ubuntu-22.04
+
+  # Instance flavor (use: openstack flavor list)
+  flavor: m1.small
+
+  # Public network name for floating IP (use: openstack network list)
+  public_net: public
+
+  # Database password (change this!)
+  db_password: secure_password_123
